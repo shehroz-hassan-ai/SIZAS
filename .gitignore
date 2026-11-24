@@ -1,0 +1,106 @@
+# ==========================================
+# 1. Aapke Diye Hue Core Rules
+# ==========================================
+.env
+*.dump
+node_modules/
+.next/
+.venv/
+__pycache__/
+
+# ==========================================
+# 2. Extra Security, API Keys & Secrets
+# ==========================================
+.env.*
+!.env.example
+!.env.*.example
+*.env
+*.env.*
+!*.env.example
+!*.env.*.example
+*.pem
+*.key
+*.crt
+*.p8
+*.der
+*.p12
+*.pfx
+*.jks
+*.keystore
+*.mobileprovision
+client_secret*.json
+*credentials*.json
+*secret*.json
+credentials.json
+secrets.json
+.pgpass
+*.pgpass
+.pg_service.conf
+
+# ==========================================
+# 3. User Data & Database Backups
+# ==========================================
+*.sql
+!/backend/migrations/*.sql
+!/backend/migrations/**/*.sql
+!/backend/tests/*.sql
+!/backend/tests/**/*.sql
+*.sqlite
+*.sqlite3
+*.db
+*.dump.*
+*.pgdump
+*.pgdump.*
+*.backup
+*.bak
+*.sql.gz
+backups/
+**/.sizas-backups/
+/backend/data/workspaces/
+
+# ==========================================
+# 4. Python, Build & Cache Files
+# ==========================================
+venv/
+env/
+__pypackages__/
+.tox/
+.nox/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+.coverage.*
+htmlcov/
+
+# ==========================================
+# 5. Frontend / Next.js Build & Logs
+# ==========================================
+out/
+dist/
+build/
+coverage/
+.turbo/
+*.tsbuildinfo
+*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+.pnpm-debug.log*
+*.tmp
+*.temp
+*.swp
+*.swo
+*.orig
+*.rej
+*~
+
+# ==========================================
+# 6. OS & Editor Files
+# ==========================================
+.DS_Store
+Thumbs.db
+.idea/
