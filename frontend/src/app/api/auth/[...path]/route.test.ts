@@ -41,6 +41,9 @@ describe("same-origin authentication proxy", () => {
     ]);
     expect(upstreamHeaders.get("cookie")).toBe("sizas_session=session-secret");
     expect(upstreamHeaders.get("origin")).toBe("http://localhost:3000");
+    expect(upstreamHeaders.get("x-sizas-oauth-origin")).toBe(
+      "http://localhost:3000",
+    );
   });
 
   it("keeps OAuth callback values out of the internal request URL", async () => {
@@ -68,6 +71,9 @@ describe("same-origin authentication proxy", () => {
     expect(new URL(url.toString()).search).toBe("");
     expect(upstreamHeaders.get("x-sizas-google-oauth-code")).toBe("one-time-code");
     expect(upstreamHeaders.get("x-sizas-google-oauth-state")).toBe("oauth-state");
+    expect(upstreamHeaders.get("x-sizas-oauth-origin")).toBe(
+      "http://localhost:3000",
+    );
     expect(response.headers.get("location")).toBe(
       "/?auth_error=google_signin_failed&auth_reason=token_exchange_invalid_grant",
     );

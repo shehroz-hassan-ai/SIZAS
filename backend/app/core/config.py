@@ -1,8 +1,24 @@
-from pathlib import Path
 from functools import lru_cache
+from pathlib import Path
+import re
+from fnmatch import fnmatchcase
+from urllib.parse import urlsplit
 
+from pydantic import AliasChoices, Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
-from pydantic import AliasChoices, Field
+
+
+def _strip_wrapping_quotes(value: object) -> object:
+    if not isinstance(value, str):
+        return value
+    value = value.strip()
+    while len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+        value = value[1:-1].strip()
+    return value
+
+
+def _clean_csv_item(value: str) -> str:
+    return value.strip().strip("\"'").strip()
 
 
 class Settings(BaseSettings):
@@ -41,11 +57,103 @@ class Settings(BaseSettings):
     agent_rag_top_k: int = Field(default=6, ge=1, le=20)
     agent_rag_max_chunks: int = Field(default=12000, ge=1, le=20000)
     google_client_id: str = ""
+    google_client_ids: str = ""
     google_client_secret: str = ""
     google_redirect_uri: str = "http://localhost:3000/api/auth/google/callback"
+    allowed_origins: str = ""
     admin_google_subs: str = ""
     session_ttl_seconds: int = 604800
     oauth_state_ttl_seconds: int = 600
+
+    @field_validator(
+        "frontend_origin",
+        "google_client_id",
+        "google_client_ids",
+        "google_client_secret",
+        "google_redirect_uri",
+        "allowed_origins",
+        mode="before",
+    )
+    @classmethod
+    def clean_auth_environment_values(cls, value: object) -> object:
+        return _strip_wrapping_quotes(value)
+
+    @property
+    def google_oauth_client_ids(self) -> tuple[str, ...]:
+        values = [
+            self.google_client_id,
+            *(
+                _clean_csv_item(value)
+                for value in self.google_client_ids.split(",")
+            ),
+        ]
+        return tuple(
+            dict.fromkeys(
+                _clean_csv_item(value)
+                for value in values
+                if isinstance(value, str) and _clean_csv_item(value)
+            )
+        )
+
+    @property
+    def allowed_origin_patterns(self) -> tuple[str, ...]:
+        values = (
+            tuple(
+                _clean_csv_item(value)
+                for value in self.allowed_origins.split(",")
+            )
+            if self.allowed_origins
+            else (self.frontend_origin,)
+        )
+        return tuple(dict.fromkeys(value for value in values if value))
+
+    @property
+    def cors_allowed_origins(self) -> list[str]:
+        return [
+            origin
+            for origin in self.allowed_origin_patterns
+            if "*" not in origin
+        ]
+
+    @property
+    def cors_allowed_origin_regex(self) -> str | None:
+        wildcard_patterns = [
+            re.escape(origin).replace(r"\*", "[^/]+")
+            for origin in self.allowed_origin_patterns
+            if "*" in origin
+        ]
+        if not wildcard_patterns:
+            return None
+        return "^(?:" + "|".join(wildcard_patterns) + ")$"
+
+    @property
+    def origins_configured(self) -> bool:
+        return any(
+            _clean_csv_item(value)
+            for value in self.allowed_origins.split(",")
+        )
+
+    def is_origin_allowed(self, origin: str | None) -> bool:
+        if not origin:
+            return False
+        try:
+            parsed = urlsplit(origin)
+        except ValueError:
+            return False
+        if (
+            parsed.scheme not in {"http", "https"}
+            or not parsed.netloc
+            or parsed.path
+            or parsed.query
+            or parsed.fragment
+            or parsed.username is not None
+            or parsed.password is not None
+        ):
+            return False
+        return any(
+            fnmatchcase(origin, pattern)
+            for pattern in self.allowed_origin_patterns
+        )
 
     @property
     def configured_admin_google_subs(self) -> frozenset[str]:

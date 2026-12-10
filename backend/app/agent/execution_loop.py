@@ -27,6 +27,7 @@ from app.agent.tool_registry import (
     ToolContext,
     ToolRegistry,
     ToolResult,
+    VERIFICATION_EVIDENCE_TOOLS,
 )
 from app.agent.workflow import AgentGraphState, build_agent_workflow
 from app.agent.workspace import ProjectWorkspace, WorkspaceError
@@ -118,6 +119,7 @@ class AgentExecutionLoop:
         )
         self._pending_decision: AgentDecision | None = None
         self._history_restored = False
+        self._verification_required = False
         self._retrieval_available: bool | None = None
         self._retrieval_error: str | None = None
         self._rag_status: dict[str, object] = {
@@ -398,11 +400,16 @@ class AgentExecutionLoop:
                 "verified": False,
             }
         if self.state.tool_calls >= self.state.max_tool_calls:
-            return {
-                "final_status": "failed",
-                "final_summary": "The tool-call limit was reached before verification.",
-                "verified": False,
-            }
+            evidence_ids = self._verification_evidence_ids()
+            if not evidence_ids:
+                return {
+                    "final_status": "failed",
+                    "final_summary": "The tool-call limit was reached before verification.",
+                    "verified": False,
+                }
+            self._verification_required = True
+            self.state.verification_evidence_ids = evidence_ids
+            return {"final_status": None}
         try:
             files, truncated = self.workspace.list_files()
             self._record_step(
@@ -422,8 +429,29 @@ class AgentExecutionLoop:
             }
         return {"final_status": None}
 
+    def _verification_evidence_ids(self) -> list[str]:
+        return list(
+            self.db.scalars(
+                select(ToolExecution.id)
+                .where(
+                    ToolExecution.task_id == self.task.id,
+                    ToolExecution.user_id == self.user.id,
+                    ToolExecution.status == "succeeded",
+                    ToolExecution.tool_name.in_(VERIFICATION_EVIDENCE_TOOLS),
+                )
+                .order_by(ToolExecution.completed_at.desc(), ToolExecution.id.desc())
+                .limit(10)
+            )
+        )
+
     def retrieve_context(self, graph_state: AgentGraphState) -> AgentGraphState:
         self._sync_state(graph_state)
+        if self._verification_required:
+            return {
+                "retrieved_context": self.state.retrieved_context,
+                "retrieval_available": self._retrieval_available,
+                "retrieval_error": self._retrieval_error,
+            }
         if self._retrieval_available is False:
             return {
                 "retrieved_context": [],
@@ -507,10 +535,31 @@ class AgentExecutionLoop:
         self._sync_state(graph_state)
         self.state.iteration += 1
         planning_only = self.state.plan is None
+        declarations = self.registry.declarations(planning_only=planning_only)
+        if not planning_only:
+            declarations = [
+                declaration
+                for declaration in declarations
+                if declaration.name != "plan_task"
+            ]
+        if self._verification_required:
+            declarations = [
+                declaration
+                for declaration in declarations
+                if declaration.name == "verify_objective"
+            ]
+            if not declarations:
+                return {
+                    "iteration": self.state.iteration,
+                    "current_decision": None,
+                    "final_status": "failed",
+                    "final_summary": "The verification tool is unavailable.",
+                    "verified": False,
+                }
         try:
             decision = self.provider.decide(
                 self.state,
-                self.registry.declarations(planning_only=planning_only),
+                declarations,
             )
         except PlannerError as exc:
             self._record_reasoning_error(str(exc))
@@ -542,6 +591,18 @@ class AgentExecutionLoop:
                 "current_decision": None,
                 "final_status": "failed",
                 "final_summary": "The agent returned text without verified evidence.",
+                "verified": False,
+            }
+
+        if self._verification_required and decision.tool_name != "verify_objective":
+            self._record_reasoning_error(
+                "The tool-call budget is exhausted; only objective verification is allowed."
+            )
+            return {
+                "iteration": self.state.iteration,
+                "current_decision": None,
+                "final_status": "failed",
+                "final_summary": "The agent could not verify the objective within the tool-call budget.",
                 "verified": False,
             }
 
@@ -643,6 +704,15 @@ class AgentExecutionLoop:
                 "final_status": "completed",
                 "final_summary": str(output.get("summary", "Objective verified.")),
                 "verified": True,
+            }
+        if self._verification_required:
+            return {
+                "route": "failed",
+                "final_status": "failed",
+                "final_summary": (
+                    "The tool-call budget was exhausted and objective verification did not pass."
+                ),
+                "verified": False,
             }
         if output.get("stopped") is True or graph_state.get("route") == "failed":
             return {

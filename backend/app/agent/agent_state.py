@@ -26,6 +26,7 @@ class AgentState:
     successful_execution_ids: list[str] = field(default_factory=list)
     failed_action_counts: dict[str, int] = field(default_factory=dict)
     verification: dict[str, object] | None = None
+    verification_evidence_ids: list[str] = field(default_factory=list)
     final_report: dict[str, object] | None = None
 
     def action_key(self, name: str, arguments: dict[str, object]) -> str:
@@ -58,6 +59,7 @@ class AgentState:
             "recent_tool_observations": self.history[-10:],
             "retrieved_context": self.retrieved_context,
             "verification": self.verification,
+            "verification_evidence_ids": self.verification_evidence_ids,
         }
         serialized = json.dumps(redact_data(value), ensure_ascii=True, default=str)
         return serialized[:maximum_chars]

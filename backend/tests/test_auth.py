@@ -14,7 +14,7 @@ from app.api.dependencies import auth as auth_dependencies
 from app.api.routes import auth as auth_routes
 from app.core.config import Settings
 from app.db.session import get_db
-from app.main import app
+from app.main import app, create_app, validate_google_oauth_configuration
 from app.models import AuthSession, Base, OAuthTransaction, User
 
 
@@ -65,7 +65,11 @@ def begin_login(client: TestClient) -> tuple[str, dict[str, list[str]]]:
     )
 
 
-async def fake_exchange(_code: str, _verifier: str) -> str:
+async def fake_exchange(
+    _code: str,
+    _verifier: str,
+    _redirect_uri: str | None = None,
+) -> str:
     return "verified-by-test"
 
 
@@ -157,7 +161,11 @@ def test_token_exchange_failure_returns_safe_callback_diagnostic(
     client, _, _ = auth_environment
     state, _authorization = begin_login(client)
 
-    async def reject_exchange(_code: str, _verifier: str) -> str:
+    async def reject_exchange(
+        _code: str,
+        _verifier: str,
+        _redirect_uri: str | None = None,
+    ) -> str:
         raise auth_routes.GoogleTokenExchangeError("token_exchange_invalid_grant")
 
     monkeypatch.setattr(auth_routes, "exchange_authorization_code", reject_exchange)
@@ -400,29 +408,48 @@ def test_google_id_token_claims_are_checked(
     def fake_verify(
         encoded_token: str,
         _request: object,
-        audience: str,
+        audience: str | None,
+        clock_skew_in_seconds: int,
     ) -> dict[str, object]:
         assert encoded_token == "opaque-token"
-        assert audience == settings.google_client_id
+        assert audience is None
+        assert clock_skew_in_seconds == 10
         return claims
 
     monkeypatch.setattr(auth_routes.id_token, "verify_oauth2_token", fake_verify)
 
+    settings.google_client_ids = " secondary-client-id "
+    claims["aud"] = ["secondary-client-id", "another-client"]
     assert (
         auth_routes.verify_google_id_token("opaque-token", "expected-nonce")["sub"]
         == "google-subject"
     )
+    claims["aud"] = settings.google_client_id
+    claims["exp"] = time() - 5
+    assert (
+        auth_routes.verify_google_id_token("opaque-token", "expected-nonce")["sub"]
+        == "google-subject"
+    )
+    claims["exp"] = time() + 300
 
     for field, invalid_value in (
         ("iss", "https://evil.example"),
         ("aud", "another-client"),
-        ("exp", time() - 1),
+        ("exp", time() - 11),
         ("nonce", "another-nonce"),
         ("email_verified", False),
     ):
         claims[field] = invalid_value
-        with pytest.raises(auth_routes.InvalidGoogleToken):
+        with pytest.raises(auth_routes.InvalidGoogleToken) as error:
             auth_routes.verify_google_id_token("opaque-token", "expected-nonce")
+        expected_reason = {
+            "iss": "issuer",
+            "aud": "audience",
+            "exp": "expiration",
+            "nonce": "nonce",
+            "email_verified": "email_unverified",
+        }[field]
+        assert error.value.reason == expected_reason
         claims[field] = {
             "iss": "https://accounts.google.com",
             "aud": settings.google_client_id,
@@ -430,6 +457,166 @@ def test_google_id_token_claims_are_checked(
             "nonce": "expected-nonce",
             "email_verified": True,
         }[field]
+
+
+def test_google_token_verification_logs_reason_without_exception_details(
+    auth_environment: tuple[TestClient, sessionmaker[Session], Settings],
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    def reject_token(
+        _token: str,
+        _request: object,
+        **_kwargs: object,
+    ) -> dict[str, object]:
+        raise ValueError("Token has wrong audience private-client-value")
+
+    monkeypatch.setattr(auth_routes.id_token, "verify_oauth2_token", reject_token)
+    caplog.set_level(logging.WARNING, logger="app.api.routes.auth")
+
+    with pytest.raises(auth_routes.InvalidGoogleToken) as error:
+        auth_routes.verify_google_id_token("opaque-token", "expected-nonce")
+
+    assert error.value.reason == "audience"
+    assert "reason=audience" in caplog.text
+    assert "private-client-value" not in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("exception", "expected_reason"),
+    [
+        (ValueError("Token has wrong audience"), "audience"),
+        (ValueError("Token expired"), "expiration"),
+        (ValueError("Token used too early; check clock"), "clock_skew"),
+        (auth_routes.GoogleAuthError("Wrong issuer"), "issuer"),
+        (auth_routes.TransportError("certificate endpoint unreachable"), "certificate_fetch"),
+        (auth_routes.MalformedError("Could not verify token signature."), "signature"),
+    ],
+)
+def test_google_token_verification_classifies_internal_errors(
+    exception: Exception,
+    expected_reason: str,
+) -> None:
+    assert (
+        auth_routes._google_token_verification_reason(exception)
+        == expected_reason
+    )
+
+
+def test_google_auth_environment_values_are_normalized() -> None:
+    settings = Settings(
+        google_client_id=' "primary-client" ',
+        google_client_ids='"secondary-client", \'third-client\'',
+        google_client_secret=' "secret-value" ',
+        allowed_origins='"https://studio.example", "https://*.vercel.app"',
+    )
+
+    assert settings.google_client_id == "primary-client"
+    assert settings.google_client_ids == '"secondary-client", \'third-client\''
+    assert settings.google_client_secret == "secret-value"
+    assert settings.google_oauth_client_ids == (
+        "primary-client",
+        "secondary-client",
+        "third-client",
+    )
+    assert settings.is_origin_allowed("https://sizas-preview.vercel.app")
+    assert not settings.is_origin_allowed("https://attacker.example")
+
+
+def test_google_auth_startup_requires_client_id() -> None:
+    settings = Settings(google_client_id="", google_client_secret="test-secret")
+
+    with pytest.raises(RuntimeError, match="GOOGLE_CLIENT_ID"):
+        validate_google_oauth_configuration(settings)
+
+
+def test_google_auth_startup_logs_only_client_id_prefix(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    settings = Settings(
+        google_client_id="public-client-id.apps.googleusercontent.com",
+        google_client_secret="secret-that-must-not-be-logged",
+        allowed_origins="http://localhost:3000",
+    )
+    caplog.set_level(logging.INFO, logger="app.main")
+
+    validate_google_oauth_configuration(settings)
+
+    assert "client_id_prefix=public" in caplog.text
+    assert "secret-that-must-not-be-logged" not in caplog.text
+
+
+def test_google_auth_config_check_exposes_only_booleans(
+    auth_environment: tuple[TestClient, sessionmaker[Session], Settings],
+) -> None:
+    client, _, settings = auth_environment
+    settings.allowed_origins = "https://*.vercel.app"
+
+    response = client.get("/api/v1/auth/config-check")
+
+    assert response.status_code == 200
+    assert response.json() == {
+        "client_id_set": True,
+        "origins_configured": True,
+    }
+
+
+def test_google_oauth_uses_allowed_preview_origin_for_both_steps(
+    auth_environment: tuple[TestClient, sessionmaker[Session], Settings],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client, _, settings = auth_environment
+    settings.allowed_origins = "https://*.vercel.app"
+    preview_origin = "https://sizas-feature.vercel.app"
+    login = client.get(
+        "/api/v1/auth/google/login",
+        headers={"x-sizas-oauth-origin": preview_origin},
+        follow_redirects=False,
+    )
+    authorization = parse_qs(urlparse(login.headers["location"]).query)
+    state = authorization["state"][0]
+    callback_uri = f"{preview_origin}/api/auth/google/callback"
+    exchanged_redirects: list[str] = []
+
+    async def fake_exchange_for_preview(
+        _code: str,
+        _verifier: str,
+        redirect_uri: str,
+    ) -> str:
+        exchanged_redirects.append(redirect_uri)
+        return "verified-by-test"
+
+    monkeypatch.setattr(
+        auth_routes,
+        "exchange_authorization_code",
+        fake_exchange_for_preview,
+    )
+    monkeypatch.setattr(
+        auth_routes,
+        "verify_google_id_token",
+        lambda _token, nonce: {
+            "iss": "https://accounts.google.com",
+            "aud": settings.google_client_id,
+            "exp": time() + 300,
+            "nonce": nonce,
+            "sub": "preview-subject",
+            "email": "preview@example.com",
+            "email_verified": True,
+        },
+    )
+
+    callback = client.get(
+        "/api/v1/auth/google/callback",
+        params={"code": "authorization-code", "state": state},
+        headers={"x-sizas-oauth-origin": preview_origin},
+        follow_redirects=False,
+    )
+
+    assert login.status_code == 302
+    assert authorization["redirect_uri"] == [callback_uri]
+    assert callback.status_code == 303
+    assert callback.headers["location"] == f"{preview_origin}/dashboard"
+    assert exchanged_redirects == [callback_uri]
 
 
 def test_oauth_callback_rejects_bad_state_without_creating_a_session(
@@ -638,4 +825,41 @@ def test_cors_allows_only_the_configured_frontend_origin(
     )
 
     assert allowed.headers["access-control-allow-origin"] == settings.frontend_origin
+    assert "access-control-allow-origin" not in rejected.headers
+
+
+def test_cors_allows_origins_from_configured_preview_pattern(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    settings = Settings(
+        database_url=None,
+        google_client_id="test-client",
+        google_client_secret="test-secret",
+        allowed_origins="http://localhost:3000,https://*.vercel.app",
+    )
+    monkeypatch.setattr("app.main.get_settings", lambda: settings)
+    test_app = create_app()
+
+    with TestClient(test_app) as client:
+        allowed = client.options(
+            "/api/v1/auth/logout",
+            headers={
+                "Origin": "https://sizas-preview.vercel.app",
+                "Access-Control-Request-Method": "POST",
+                "Access-Control-Request-Headers": "x-csrf-token",
+            },
+        )
+        rejected = client.options(
+            "/api/v1/auth/logout",
+            headers={
+                "Origin": "https://attacker.example",
+                "Access-Control-Request-Method": "POST",
+                "Access-Control-Request-Headers": "x-csrf-token",
+            },
+        )
+
+    assert (
+        allowed.headers["access-control-allow-origin"]
+        == "https://sizas-preview.vercel.app"
+    )
     assert "access-control-allow-origin" not in rejected.headers

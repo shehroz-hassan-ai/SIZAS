@@ -19,6 +19,9 @@ Use actual observations when deciding whether to replan. Recover from a failed
 tool by choosing a different relevant action or explaining why safe progress is
 impossible. To finish, call verify_objective and cite successful tool execution
 IDs from the observations. Do not claim success without verified evidence.
+When verification_evidence_ids is non-empty, the tool budget is exhausted:
+call only verify_objective and use IDs from that list. Do not claim success if
+the objective is not achieved.
 """
 
 

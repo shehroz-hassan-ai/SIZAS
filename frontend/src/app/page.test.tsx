@@ -111,6 +111,29 @@ describe("studio health status", () => {
     expect(window.location.search).toBe("");
   });
 
+  it("explains Google identity-token verification failures", async () => {
+    window.history.replaceState(
+      null,
+      "",
+      "/?auth_error=google_signin_failed&auth_reason=identity_token_signature_or_claims",
+    );
+    vi.mocked(fetch).mockImplementation((input) =>
+      Promise.resolve(
+        String(input) === "/api/auth/me"
+          ? new Response(null, { status: 401 })
+          : Response.json({ status: "ok" }),
+      ),
+    );
+
+    renderHome();
+
+    expect(
+      await screen.findByText(
+        "Google sign-in could not be completed. Please try again. Google's identity token could not be verified. Check that the configured OAuth client matches the sign-in app.",
+      ),
+    ).toHaveAttribute("role", "alert");
+  });
+
   it("uses a CSRF-protected logout request for an authenticated user", async () => {
     vi.mocked(fetch).mockImplementation((input) => {
       switch (String(input)) {

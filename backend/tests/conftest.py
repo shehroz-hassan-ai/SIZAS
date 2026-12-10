@@ -17,7 +17,12 @@ def isolate_application_lifespan_from_configured_database(
 ) -> None:
     from app.core.config import Settings
 
-    test_settings = Settings(database_url=None)
+    test_settings = Settings(
+        database_url=None,
+        google_client_id="test-client.apps.googleusercontent.com",
+        google_client_secret="test-google-client-secret",
+        allowed_origins="http://localhost:3000",
+    )
     monkeypatch.setattr("app.main.get_settings", lambda: test_settings)
     monkeypatch.setattr("app.main.dispose_database_engine", lambda: None)
 

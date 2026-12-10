@@ -572,7 +572,11 @@ def test_proposed_changes_require_approval_and_use_backup(
 ) -> None:
     factory, workspace_root = agent_environment
     user, project, _task = _records(factory)
-    settings = _settings(workspace_root, agent_max_iterations=3)
+    settings = _settings(
+        workspace_root,
+        agent_max_iterations=3,
+        agent_max_tool_calls=4,
+    )
     session_tokens = {"owner": "agent-session"}
     csrf_tokens = {"owner": "agent-csrf"}
     with factory() as db:
@@ -623,11 +627,27 @@ def test_proposed_changes_require_approval_and_use_backup(
 
         class ApprovalPlanner:
             provider_name = "mock"
-            calls = 0
-            closed = False
+            calls: int
+            closed: bool
+            declared_tools: list[tuple[bool, list[str]]]
 
-            def decide(self, state: AgentState, _declarations: list[types.FunctionDeclaration]):
+            def __init__(self) -> None:
+                self.calls = 0
+                self.closed = False
+                self.declared_tools = []
+
+            def decide(self, state: AgentState, declarations: list[types.FunctionDeclaration]):
                 self.calls += 1
+                self.declared_tools.append(
+                    (
+                        state.plan is not None,
+                        [
+                            declaration.name
+                            for declaration in declarations
+                            if declaration.name is not None
+                        ],
+                    )
+                )
                 if state.plan is None:
                     return AgentDecision(
                         tool_name="plan_task",
@@ -769,6 +789,12 @@ def test_proposed_changes_require_approval_and_use_backup(
         assert all(provider.closed for provider in providers)
         assert len(embedding_providers) == 2
         assert all(embeddings.closed for embeddings in embedding_providers)
+        assert all(
+            "plan_task" not in declared_tools
+            for provider in providers
+            for has_plan, declared_tools in provider.declared_tools
+            if has_plan
+        )
         assert client.get(f"/api/v1/agent/tasks/{task_id}").status_code == 200
         assert client.get(f"/api/v1/agent/tasks/{task_id}/steps").status_code == 200
         assert client.get(f"/api/v1/agent/tasks/{task_id}/logs").status_code == 200

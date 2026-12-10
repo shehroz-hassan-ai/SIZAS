@@ -41,6 +41,15 @@ AUTOMATIC_SYNTAX_EXTENSIONS = frozenset(
     {".py", ".pyi", ".js", ".mjs", ".cjs", ".jsx", ".ts", ".tsx", ".json"}
 )
 NON_PYTHON_SYNTAX_EXTENSIONS = AUTOMATIC_SYNTAX_EXTENSIONS - {".py", ".pyi"}
+VERIFICATION_EVIDENCE_TOOLS = frozenset(
+    {
+        "analyze_python_file",
+        "validate_source_syntax",
+        "inspect_project_configuration",
+        "read_project_file",
+        "run_approved_check",
+    }
+)
 
 
 class ToolInput(BaseModel):
@@ -777,15 +786,7 @@ def _verify_objective(context: ToolContext, payload: ToolInput) -> Mapping[str, 
             ToolExecution.task_id == context.task.id,
             ToolExecution.user_id == context.task.user_id,
             ToolExecution.status == "succeeded",
-            ToolExecution.tool_name.in_(
-                {
-                    "analyze_python_file",
-                    "validate_source_syntax",
-                    "inspect_project_configuration",
-                    "read_project_file",
-                    "run_approved_check",
-                }
-            ),
+            ToolExecution.tool_name.in_(VERIFICATION_EVIDENCE_TOOLS),
         )
     ).all()
     accepted = {record.id for record in records}

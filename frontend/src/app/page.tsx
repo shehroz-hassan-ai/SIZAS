@@ -87,6 +87,8 @@ export default function Home() {
                 "Google identity was issued for a different OAuth client.",
               identity_nonce:
                 "The Google identity did not match this sign-in attempt.",
+              identity_token_signature_or_claims:
+                "Google's identity token could not be verified. Check that the configured OAuth client matches the sign-in app.",
               missing_authorization_code:
                 "Google returned without an authorization code.",
               oauth_not_configured:

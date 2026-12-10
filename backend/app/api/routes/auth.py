@@ -6,14 +6,18 @@ import secrets
 import time
 from datetime import datetime, timedelta, timezone
 from typing import Any
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlsplit
 
 import httpx
 from cryptography.fernet import Fernet, InvalidToken
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse, RedirectResponse
-from google.auth.exceptions import GoogleAuthError
+from google.auth.exceptions import (
+    GoogleAuthError,
+    MalformedError,
+    TransportError,
+)
 from google.auth.transport.requests import Request as GoogleRequest
 from google.oauth2 import id_token
 from pydantic import BaseModel
@@ -30,7 +34,7 @@ from app.api.dependencies.auth import (
     require_csrf,
     session_cookie_name,
 )
-from app.core.config import get_settings
+from app.core.config import Settings, get_settings
 from app.db.session import get_db
 from app.models import AuthSession, OAuthTransaction, User
 
@@ -39,6 +43,8 @@ logger = logging.getLogger(__name__)
 GOOGLE_AUTHORIZATION_ENDPOINT = "https://accounts.google.com/o/oauth2/v2/auth"
 GOOGLE_TOKEN_ENDPOINT = "https://oauth2.googleapis.com/token"
 GOOGLE_ISSUERS = {"https://accounts.google.com", "accounts.google.com"}
+GOOGLE_CLOCK_SKEW_SECONDS = 10
+GOOGLE_CALLBACK_PATH = "/api/auth/google/callback"
 GOOGLE_ERROR_CODES = {
     "admin_policy_enforced",
     "access_denied",
@@ -89,6 +95,33 @@ def _safe_google_error_code(value: object) -> str:
     if isinstance(value, str) and value in GOOGLE_ERROR_CODES:
         return value
     return "unknown"
+
+
+def _oauth_redirect_uri(request: Request, settings: Settings) -> str:
+    origin = request.headers.get("x-sizas-oauth-origin")
+    if not origin:
+        return settings.google_redirect_uri
+    if not settings.is_origin_allowed(origin):
+        raise ValueError("OAuth origin is not allowed")
+    return f"{origin.rstrip('/')}{GOOGLE_CALLBACK_PATH}"
+
+
+def _google_token_verification_reason(exc: Exception) -> str:
+    if isinstance(exc, (RequestException, TransportError)):
+        return "certificate_fetch"
+
+    message = str(exc).casefold()
+    if "wrong issuer" in message:
+        return "issuer"
+    if "audience" in message:
+        return "audience"
+    if "used too early" in message or "clock" in message:
+        return "clock_skew"
+    if "expired" in message:
+        return "expiration"
+    if isinstance(exc, MalformedError) or "signature" in message:
+        return "signature"
+    return "token_verification"
 
 
 def _b64url(value: bytes) -> str:
@@ -144,7 +177,7 @@ def _delete_state_cookie(response: Response) -> None:
 
 
 @router.get("/google/login", include_in_schema=False)
-def google_login(db: Session = Depends(get_db)) -> Response:
+def google_login(request: Request, db: Session = Depends(get_db)) -> Response:
     settings = get_settings()
     if not settings.google_client_id or not settings.google_client_secret:
         logger.error("Google OAuth is unavailable because required settings are missing.")
@@ -152,6 +185,14 @@ def google_login(db: Session = Depends(get_db)) -> Response:
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="Google authentication is not configured.",
         )
+    try:
+        redirect_uri = _oauth_redirect_uri(request, settings)
+    except ValueError as exc:
+        logger.warning("Google OAuth login rejected an unconfigured origin.")
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Google sign-in origin is not configured.",
+        ) from exc
 
     state = secrets.token_urlsafe(32)
     nonce = secrets.token_urlsafe(32)
@@ -177,7 +218,7 @@ def google_login(db: Session = Depends(get_db)) -> Response:
 
     authorization_url = f"{GOOGLE_AUTHORIZATION_ENDPOINT}?{urlencode({
         'client_id': settings.google_client_id,
-        'redirect_uri': settings.google_redirect_uri,
+        'redirect_uri': redirect_uri,
         'response_type': 'code',
         'scope': 'openid email profile',
         'state': state,
@@ -193,8 +234,10 @@ def google_login(db: Session = Depends(get_db)) -> Response:
 async def exchange_authorization_code(
     code: str,
     code_verifier: str,
+    redirect_uri: str | None = None,
 ) -> str:
     settings = get_settings()
+    redirect_uri = redirect_uri or settings.google_redirect_uri
     try:
         async with httpx.AsyncClient(timeout=10.0) as client:
             response = await client.post(
@@ -203,7 +246,7 @@ async def exchange_authorization_code(
                     "code": code,
                     "client_id": settings.google_client_id,
                     "client_secret": settings.google_client_secret,
-                    "redirect_uri": settings.google_redirect_uri,
+                    "redirect_uri": redirect_uri,
                     "grant_type": "authorization_code",
                     "code_verifier": code_verifier,
                 },
@@ -254,27 +297,40 @@ def verify_google_id_token(
 ) -> dict[str, Any]:
     settings = get_settings()
     try:
+        # Validate audiences below so both scalar and multi-audience ID tokens work.
         claims = id_token.verify_oauth2_token(
             encoded_token,
             GoogleRequest(),
-            audience=settings.google_client_id,
+            audience=None,
+            clock_skew_in_seconds=GOOGLE_CLOCK_SKEW_SECONDS,
         )
     except (GoogleAuthError, RequestException, ValueError) as exc:
-        logger.warning("ID token verify failed: %s", type(exc).__name__)
-        raise InvalidGoogleToken("token_signature_or_claims") from exc
+        reason = _google_token_verification_reason(exc)
+        logger.warning("ID token verification failed (reason=%s).", reason)
+        raise InvalidGoogleToken(reason) from exc
 
     issuer = claims.get("iss")
     audience = claims.get("aud")
     expires_at = claims.get("exp")
     nonce = claims.get("nonce")
-    valid_audience = audience == settings.google_client_id or (
-        isinstance(audience, list) and settings.google_client_id in audience
+    valid_audience = (
+        audience in settings.google_oauth_client_ids
+        if isinstance(audience, str)
+        else isinstance(audience, list)
+        and any(
+            isinstance(client_id, str)
+            and client_id in settings.google_oauth_client_ids
+            for client_id in audience
+        )
     )
     if issuer not in GOOGLE_ISSUERS:
         raise InvalidGoogleToken("issuer")
     if not valid_audience:
         raise InvalidGoogleToken("audience")
-    if not isinstance(expires_at, (int, float)) or expires_at <= time.time():
+    if (
+        not isinstance(expires_at, (int, float))
+        or expires_at + GOOGLE_CLOCK_SKEW_SECONDS <= time.time()
+    ):
         raise InvalidGoogleToken("expiration")
     if not isinstance(nonce, str) or not secrets.compare_digest(nonce, expected_nonce):
         raise InvalidGoogleToken("nonce")
@@ -291,6 +347,15 @@ def verify_google_id_token(
         if value is not None and (not isinstance(value, str) or len(value) > max_length):
             raise InvalidGoogleToken("optional_claim")
     return claims
+
+
+@router.get("/config-check", include_in_schema=False)
+def google_auth_config_check() -> dict[str, bool]:
+    settings = get_settings()
+    return {
+        "client_id_set": bool(settings.google_client_id),
+        "origins_configured": settings.origins_configured,
+    }
 
 
 def _callback_error(
@@ -323,6 +388,15 @@ async def google_callback(
             "Google authentication is not configured.",
             status.HTTP_503_SERVICE_UNAVAILABLE,
             "oauth_not_configured",
+        )
+    try:
+        redirect_uri = _oauth_redirect_uri(request, settings)
+    except ValueError:
+        logger.warning("Google OAuth callback rejected an unconfigured origin.")
+        return _callback_error(
+            "Google sign-in origin is not configured.",
+            status.HTTP_403_FORBIDDEN,
+            "oauth_origin_not_allowed",
         )
     if error:
         logger.warning(
@@ -390,7 +464,11 @@ async def google_callback(
     db.commit()
 
     try:
-        encoded_token = await exchange_authorization_code(code, code_verifier)
+        encoded_token = await exchange_authorization_code(
+            code,
+            code_verifier,
+            redirect_uri,
+        )
     except GoogleTokenExchangeError as exc:
         return _callback_error(
             "Google could not complete sign-in. Please try again.",
@@ -452,7 +530,17 @@ async def google_callback(
     db.add(auth_session)
     db.commit()
 
-    redirect = RedirectResponse(settings.frontend_origin, status_code=status.HTTP_303_SEE_OTHER)
+    redirect_parts = urlsplit(redirect_uri)
+    oauth_origin = f"{redirect_parts.scheme}://{redirect_parts.netloc}"
+    frontend_redirect = (
+        f"{oauth_origin}/dashboard"
+        if request.headers.get("x-sizas-oauth-origin")
+        else settings.frontend_origin
+    )
+    redirect = RedirectResponse(
+        frontend_redirect,
+        status_code=status.HTTP_303_SEE_OTHER,
+    )
     redirect.headers["Cache-Control"] = "no-store"
     redirect.set_cookie(
         key=session_cookie_name(),

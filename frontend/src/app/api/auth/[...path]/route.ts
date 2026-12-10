@@ -88,6 +88,12 @@ async function proxyAuthRequest(request: Request, context: RouteParams) {
 
   const url = new URL(`${backendApiUrl}/api/v1/auth/${route.path}`);
   const incomingUrl = new URL(request.url);
+  if (
+    path.join("/") === "google/login" ||
+    path.join("/") === "google/callback"
+  ) {
+    headers.set("x-sizas-oauth-origin", incomingUrl.origin);
+  }
   if (path.join("/") === "google/callback") {
     for (const name of ["code", "state", "error"] as const) {
       const value = incomingUrl.searchParams.get(name);

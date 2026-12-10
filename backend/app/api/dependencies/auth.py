@@ -87,7 +87,7 @@ def require_csrf(
 ) -> AuthenticatedIdentity:
     settings = get_settings()
     origin = request.headers.get("origin")
-    if origin != settings.frontend_origin:
+    if not settings.is_origin_allowed(origin):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Request origin is not allowed.",
