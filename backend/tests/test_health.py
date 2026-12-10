@@ -20,6 +20,10 @@ def test_health_endpoint_returns_ok() -> None:
 
     app.dependency_overrides[get_db] = override_get_db
     try:
+        render_response = client.get("/health")
+        assert render_response.status_code == 200
+        assert render_response.json() == {"status": "ok"}
+
         response = client.get("/api/v1/health")
         assert response.status_code == 200
         assert response.json() == {"status": "ok", "database": "ok"}

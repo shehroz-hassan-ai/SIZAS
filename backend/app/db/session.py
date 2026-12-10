@@ -16,11 +16,15 @@ class DatabaseConfigurationError(RuntimeError):
     pass
 
 
-def postgres_url(database_url: str | None) -> URL:
+def postgres_url(database_url: str | URL | None) -> URL:
     if not database_url:
         raise DatabaseConfigurationError("DATABASE_URL must be configured.")
     try:
-        url = make_url(database_url)
+        url = (
+            database_url
+            if isinstance(database_url, URL)
+            else make_url(database_url)
+        )
     except ArgumentError:
         raise DatabaseConfigurationError("DATABASE_URL is invalid.") from None
 

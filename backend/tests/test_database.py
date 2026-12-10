@@ -7,6 +7,7 @@ from alembic import command
 from alembic.config import Config
 from fastapi.testclient import TestClient
 from sqlalchemy import Engine, create_engine, event, inspect, select, text
+from sqlalchemy.engine import URL
 from sqlalchemy.exc import IntegrityError, OperationalError, SQLAlchemyError
 from sqlalchemy.orm import Session, configure_mappers, sessionmaker
 
@@ -53,6 +54,26 @@ def test_postgres_url_requires_postgresql_and_uses_psycopg3() -> None:
         database.postgres_url(None)
     with pytest.raises(database.DatabaseConfigurationError, match="Psycopg 3"):
         database.postgres_url("sqlite:///not-a-production-database.sqlite")
+
+
+def test_postgres_url_preserves_special_characters_in_password() -> None:
+    password = "p@ss#word/path:with?reserved&chars"
+    url = URL.create(
+        "postgresql",
+        username="dbuser",
+        password=password,
+        host="aws-0-ap-southeast-1.pooler.supabase.com",
+        port=5432,
+        database="postgres",
+    )
+
+    normalized_url = database.postgres_url(url)
+    rendered_url = normalized_url.render_as_string(hide_password=False)
+
+    assert normalized_url.drivername == "postgresql+psycopg"
+    assert normalized_url.password == password
+    assert rendered_url.count("@") == 1
+    assert database.postgres_url(rendered_url).password == password
 
 
 def test_postgres_engine_uses_pooling_without_connecting() -> None:

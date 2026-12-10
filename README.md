@@ -8,7 +8,7 @@ SIZAS is a modular-monolith foundation for an AI-assisted code debugging and rep
 - `backend/` — FastAPI application, PostgreSQL models and migrations, Google OIDC, and API routes.
 - The frontend's `/api/health` and `/api/auth/*` routes proxy to FastAPI using the server-only `BACKEND_API_URL` setting.
 - Google identity is keyed by Google's stable `sub`; OAuth tokens are verified and discarded, transaction secrets are encrypted, and sessions are opaque server-backed cookies.
-- PostgreSQL (SQLAlchemy 2.x and Psycopg 3) is required for application persistence. `GET /api/v1/health` runs `SELECT 1` and reports unavailable if the database is unconfigured or unreachable.
+- PostgreSQL (SQLAlchemy 2.x and Psycopg 3) is required for application persistence. `GET /health` runs `SELECT 1` and returns `{"status":"ok"}` when the database is reachable; `GET /api/v1/health` retains its existing database status response.
 - Projects and every task child record carry database-enforced user ownership. Project API queries are scoped to the authenticated session user. Project ZIP archives are validated and extracted into private per-user/per-project directories under `AGENT_WORKSPACE_ROOT`; original workspace files remain on disk, while redacted retrieval chunks and embeddings are stored in PostgreSQL.
 - The single-agent engine uses Gemini native function calling, a bounded LangGraph observe/retrieve/plan/execute/replan/verify workflow, a PostgreSQL checkpointer for resumable execution, and PostgreSQL execution records. File changes are proposals until explicitly approved.
 - Gemini function calling and Google OpenID Connect are configured through environment variables; no credentials are included.
@@ -54,6 +54,16 @@ uvicorn app.main:app --reload --no-access-log
 
 Set `DATABASE_URL` in `backend\.env` before migrating. Use a PostgreSQL connection URL such as `postgresql+psycopg://sizas_app:<URL-encoded-password>@localhost:5432/sizas`; the template intentionally does not assume a username or password.
 The API is available at `http://127.0.0.1:8000`; its health endpoint is `http://127.0.0.1:8000/api/v1/health`.
+
+### Render deployment
+
+Set the Render service Root Directory to `backend`, configure `DATABASE_URL` and other required secrets in the Render dashboard, and keep `DATABASE_POOL_SIZE` at `5`. Set the Health Check Path to `/health`.
+
+Use this exact Start Command:
+
+```text
+alembic upgrade head && uvicorn app.main:app --host 0.0.0.0 --port $PORT
+```
 
 ### PostgreSQL on Windows
 
